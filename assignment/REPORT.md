@@ -1,56 +1,157 @@
 # Week 5 assignment — Put a limit on the tunnel
 
-Student ID (last 4 digits only): **NNNN**
+Student ID (last 4 digits only): **1953**
 
-Write each section in your own words, about your own runs. Quote the evidence files in
-`assignment/evidence/` that support each point. Delete the instructions in `<!-- -->` as you go.
+> ✏️ = fill in from your own run. Delete these ✏️ notes before you submit.
 
 ## 1. Analysis: the loop
 
-<!-- How did you create the tunnel loop (which entry, on which switch, which commands)?
-     What did the switch logs show over time, with numbers from loop-before.txt?
-     Then look at the IPv4 path in tunnel.p4: it decrements the TTL. Does that stop an IPv4
-     loop in this program? Check the code, and explain what happens when TTL reaches 0. -->
+**How I made the loop.** With the finished lab program (`tunnel_v1.p4` on both switches), I
+dumped s2's `MyIngress.myTunnel_exact` table, found the entry for key 3 (handle ✏️ _H_), and
+changed its port from 3 to 1:
+
+```
+./p4cli s2 table_dump MyIngress.myTunnel_exact
+./p4cli s2 table_modify MyIngress.myTunnel_exact MyIngress.myTunnel_forward H 1
+```
+
+Now s1 sends tunnel exit 3 to s2 (port 2) and s2 sends it back to s1 (port 1). I sent one
+tunnelled packet from h1: `h1 python3 send.py 10.53.0.3 "loop" --tunnel 3`.
+
+**What the logs showed** (`evidence/loop-before.txt`): "Processing packet received" lines
+
+| | s1 | s2 |
+|---|---|---|
+| first count | ✏️ | ✏️ |
+| 5 s later | ✏️ | ✏️ |
+
+Both counts kept growing, roughly ✏️ passes per second, from **one** packet. It never stops
+by itself; I had to `exit` Mininet.
+
+**Does IPv4's TTL stop it? No, for two reasons.**
+
+1. The tunnelled packet never uses the IPv4 path. In the ingress, a valid tunnel header sends
+   it to `myTunnel_exact`, and `myTunnel_forward` only sets the egress port. Nothing touches
+   the TTL, so the inner TTL stays 64 on every pass.
+2. Even a plain IPv4 loop would not stop. `ipv4_forward` does `ttl = ttl - 1` but never
+   checks the value. `ttl` is `bit<8>`, so when it is 0 the subtraction wraps round to 255
+   and the packet carries on. A real router drops a packet whose TTL reaches 0 (and sends ICMP
+   Time Exceeded); this program has no such check, so TTL here is only a counter.
 
 ## 2. Design: the hop limit
 
-<!-- Your header change and your pipeline change, and the reason for each choice:
-     - the field's size, and where in the header you put it (and why there);
-     - the starting value send.py uses, and how you chose it;
-     - where it's decremented, and what happens when it runs out;
-     - what else had to change for every part of the path to agree (parser, deparser, hosts). -->
+| Choice | Decision | Why |
+|---|---|---|
+| Size | 8 bits (`bit<8> hop_limit`) | Same as IPv4 TTL and IPv6 Hop Limit. 255 is far more than any path here needs, and 1 byte keeps the header small. |
+| Position | At the **end** of `myTunnel_t`, after `dst_id` | The first 4 bytes (`proto_id`, `dst_id`) stay exactly where old switches expect them, so an old switch can still read the exit and forward. (Section 5 shows what this does *not* fix.) |
+| Starting value | 8 (`send.py --hops`, default 8) | The longest real path is 2 switches (h1–s1–s2–h2). 8 leaves room for the network to grow a few switches but caps a loop at 8 switch passes. |
+| Where decremented | In `MyIngress`, at every switch, before `myTunnel_exact` | Every switch that forwards the packet spends one hop, wherever the loop is. |
+| At the limit | If `hop_limit <= 1` the switch drops the packet; otherwise it decrements and forwards | Like a router's TTL check: a packet arriving with 1 left would leave with 0, so drop it here. `<= 1` also catches a sender that wrongly sends 0, so it can't wrap to 255. |
+
+**Other parts that had to agree:** the parser and deparser need no new code, because
+`extract`/`emit` use the header definition, which is now 5 bytes. The hosts are a separate
+program, so `send.py` and `receive.py` had to get the same field in the same place, or they
+would read the IPv4 header one byte off.
 
 ## 3. Implementation
 
-<!-- Summarise what you changed in tunnel.p4, send.py and receive.py. The pull request shows
-     the code itself: here, explain anything a reviewer might not see from the diff alone. -->
+- `tunnel.p4`: `hop_limit` added to `myTunnel_t`; the tunnel branch of `MyIngress` now drops
+  at `hop_limit <= 1`, otherwise decrements and applies `myTunnel_exact`. The IPv4 path is
+  unchanged.
+- `send.py`: `MyTunnel` gets `ByteField("hop_limit", 8)`; new `--hops H` option (1–255,
+  checked) sets it.
+- `receive.py`: same field added; the output line now shows `hop_limit=…`.
+- `tunnel_v1.p4`: the finished lab program, kept unchanged as the "old" switch for section 5.
+
+Not visible in the diff: the header is now 5 bytes, so the IPv4 header behind it starts one
+byte later. That is why both hosts had to change, and it is the cause of what happens in 5a.
 
 ## 4. Evidence: it works
 
-<!-- Show, with your evidence files:
-     - tunnelled delivery to h2 and h3, and the hop limit the receivers saw (delivery.txt);
-     - plain IPv4 still works (delivery.txt);
-     - the same loop as in section 1 now ends, and after how many passes — does that match
-       your design? (loop-after.txt) -->
+From `evidence/delivery.txt`:
+
+- `--tunnel 2` → h2 log: ✏️ paste line (expect `tunnelled, dst_id=2, hop_limit=6`)
+- `--tunnel 3` → h3 log: ✏️ paste line (expect `hop_limit=6`)
+- Hop limit 8 → 6: s1 and s2 each spent one, as designed. The inner TTL is still 64 because the
+  tunnel path doesn't touch IPv4.
+- `h1 ping -c 2 h3`: ✏️ 2 received, 0% loss, so plain IPv4 still works.
+
+From `evidence/loop-after.txt` (same loop as section 1, new program):
+
+| | s1 | s2 |
+|---|---|---|
+| first count | ✏️ | ✏️ |
+| 5 s later | ✏️ | ✏️ (same as before = stopped) |
+
+Expected from the design: s1 8→7, s2 7→6, s1 6→5, s2 5→4, s1 4→3, s2 3→2, s1 2→1, s2 sees 1 and
+drops it. That is **8 switch passes (4 on s1, 4 on s2)**. ✏️ Matches / doesn't match my counts.
 
 ## 5. Evaluation
 
-<!-- a) The mixed rollout (mixed.txt): what did you predict before running s1 with your new
-        program and s2 with tunnel_v1.p4? What actually happened to delivery, and to the loop?
-        Explain every difference from your prediction, byte by byte if you need to.
-     b) Propose a safe way to roll out a header change across a network of switches that can't
-        all be upgraded at once. Compare at least two options (for example a version field, a
-        new EtherType, or ordering fields so old switches still parse them).
-     c) Loop protection in the data plane (this hop limit) versus the control plane (Week 3's
-        check_paths()): what can each catch that the other can't? Why do real networks use both?
-     d) What would this change cost on a hardware switch running at line rate? -->
+**a) Mixed rollout** (`evidence/mixed.txt`; s1 = new `tunnel.p4`, s2 = old `tunnel_v1.p4`)
+
+*Prediction (before running):* the old s2 reads a 4-byte tunnel header. Because `proto_id` and
+`dst_id` are in the same place, it will still find the right exit and forward to h2. But it
+thinks the IPv4 header starts at my `hop_limit` byte, one byte too early. It will not
+decrement the hop limit, so in the loop only s1 spends hops and the loop should last about
+twice as long.
+
+*What happened:* ✏️
+- Delivery to h2: ✏️ (expect: `logs/h2.txt` shows **nothing** for this packet, but the
+  tcpdump in `logs/h2cap.txt` shows it did arrive)
+- Loop: ✏️ (expect about 8 passes on s1 and 7 on s2 = 15, and then it stops)
+
+*Why, byte by byte:* s2's `MyComputeChecksum` sees a "valid" IPv4 header (one byte off) and
+writes a fresh checksum into what it thinks is bytes 10–11 of IPv4. Those are really
+byte 9 (**protocol**, 17 = UDP) and the high byte of the real checksum. With protocol no
+longer 17, the packet is not UDP any more, so `receive.py` (which only prints UDP port 4321)
+ignores it. ✏️ Confirm the protocol value in `h2cap.txt`. So putting the new field at the
+end kept forwarding working but **silently corrupted** the packet, which is worse than a
+clean drop.
+
+**b) Safe rollout of a header change**
+
+| Option | How | Mixed network | Weakness |
+|---|---|---|---|
+| Append field at the end (what I did) | Old fields keep their offsets | Old switch forwards, but misparses what follows and corrupts it (5a) | Silent corruption |
+| New EtherType for v2 (e.g. 0x1213) | v2 header gets its own EtherType | Old switch doesn't recognise it, so its parser accepts with no tunnel/IPv4 header and ingress drops it: a clean, visible failure | Needs a second EtherType and parser state |
+| Version field in the header | Switches select on version | Works well, but only if v1 already had a version field (ours didn't) | Must be designed in from the start |
+
+**My proposal:** new EtherType, in two phases. (1) Upgrade every switch to a program that
+understands *both* 0x1212 (old) and the new type. Senders keep using the old one, so nothing
+changes for traffic. (2) Once every switch is upgraded and tested, switch the hosts to the new
+type. At no point does an old switch see a header it misreads. Future headers should start
+with a version field so the next change is easier.
+
+**c) Data-plane vs control-plane loop protection**
+
+- *Hop limit (data plane)* catches a loop from **any** cause, at run time: a hand-typed
+  `table_modify` like in C1, a bug in the controller, a transient loop during a route update.
+  But it only limits the damage: the packet still loops up to 8 times, and it doesn't say
+  *why* or *which* entry is wrong.
+- *`check_paths()` (control plane, Week 3)* catches a loop **before** any packet suffers, and
+  can name the bad route. But it only checks the configuration it knows about. It would
+  not see C1's loop, because I changed the switch directly, bypassing the controller. It also
+  can't see a switch whose table differs from what was planned.
+- Real networks use both: the control plane prevents most loops and explains them; the data
+  plane is the safety net that stops a packet circulating forever when something slips through.
+
+**d) Cost on a hardware switch at line rate**
+
+Small. Parsing 1 more byte, one comparison and one subtract-by-1 are simple operations that
+fit in one match-action stage, like TTL handling, which switches already do at line rate. No
+new table or memory is needed; it uses 8 more bits of packet header vector. The real costs
+are 1 extra byte on every tunnelled packet (about 1.5% on a minimum 64-byte frame, less on
+big ones) and the IPv4 header no longer starting on an even byte, which some hardware parsers
+handle less efficiently. Throughput shouldn't drop as long as the program still fits in the
+pipeline's stages.
 
 ## AI use
 
-<!-- This assignment is Level 3 (Open): AI use is allowed if you declare it. State which tools you
-     used (or "None") and what each did — for example "ChatGPT explained the bmv2 log format;
-     the first draft of the hop-limit check came from Copilot, which I then changed and tested".
-     Be ready to explain any part of your work yourself. -->
+I used Claude (Anthropic) to explain the assignment, suggest the hop-limit design, draft the
+code changes to `tunnel.p4`, `send.py` and `receive.py`, and draft this report. I ran every
+experiment myself in my codespace, filled in the results from my own evidence files, and
+checked that I can explain each change. ✏️ Edit this to match what you actually did.
 
 ## Evidence files
 

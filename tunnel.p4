@@ -1,8 +1,8 @@
-/* Week 5 lab — IPv4 forwarding, plus a custom tunnel header that you will finish.
+/* Week 5 assignment — IPv4 forwarding plus a custom tunnel header with a hop limit.
  *
- * As supplied, this program forwards IPv4 by longest-prefix match. The tunnel header, its
- * table and its action are already declared; Steps 4–6 of the lab connect them to the
- * parser, the ingress control and the deparser. Look for the TODO comments.
+ * The finished lab program is kept as tunnel_v1.p4. This version adds an 8-bit hop_limit
+ * at the end of the tunnel header. Every switch drops a tunnelled packet whose hop_limit
+ * is 1 or less, and otherwise decrements it before forwarding.
  */
 #include <core.p4>
 #include <v1model.p4>
@@ -25,6 +25,8 @@ header ethernet_t {
 header myTunnel_t {
     bit<16> proto_id;   // what follows the tunnel header, like etherType (0x0800: IPv4)
     bit<16> dst_id;     // which tunnel exit to deliver to: 1 = h1, 2 = h2, 3 = h3
+    bit<8>  hop_limit;  // NEW: switches it may still cross. Added at the END so the first
+                        // 4 bytes keep the old layout (old switches still read proto_id, dst_id)
 }
 
 header ipv4_t {
@@ -121,7 +123,14 @@ control MyIngress(inout headers hdr,
 
     apply {
         if (hdr.myTunnel.isValid()) {
-            myTunnel_exact.apply();
+            // Hop limit: checked and decremented at every switch, like the IPv4 TTL.
+            // 1 or 0 left means this switch would be one hop too many, so drop.
+            if (hdr.myTunnel.hop_limit <= 1) {
+                drop();
+            } else {
+                hdr.myTunnel.hop_limit = hdr.myTunnel.hop_limit - 1;
+                myTunnel_exact.apply();
+            }
         } else if (hdr.ipv4.isValid()) {
             ipv4_lpm.apply();
         } else {
