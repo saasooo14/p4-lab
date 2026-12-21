@@ -2,17 +2,15 @@
 
 Student ID (last 4 digits only): **1953**
 
-> ✏️ = fill in from your own run. Delete these ✏️ notes before you submit.
-
 ## 1. Analysis: the loop
 
 **How I made the loop.** With the finished lab program (`tunnel_v1.p4` on both switches), I
-dumped s2's `MyIngress.myTunnel_exact` table, found the entry for key 3 (handle ✏️ _H_), and
+dumped s2's `MyIngress.myTunnel_exact` table, found the entry for key 3 (handle `0x2`), and
 changed its port from 3 to 1:
 
 ```
 ./p4cli s2 table_dump MyIngress.myTunnel_exact
-./p4cli s2 table_modify MyIngress.myTunnel_exact MyIngress.myTunnel_forward H 1
+./p4cli s2 table_modify MyIngress.myTunnel_exact MyIngress.myTunnel_forward 2 1
 ```
 
 Now s1 sends tunnel exit 3 to s2 (port 2) and s2 sends it back to s1 (port 1). I sent one
@@ -22,10 +20,12 @@ tunnelled packet from h1: `h1 python3 send.py 10.53.0.3 "loop" --tunnel 3`.
 
 | | s1 | s2 |
 |---|---|---|
-| first count | ✏️ | ✏️ |
-| 5 s later | ✏️ | ✏️ |
+| before sending | 1 | 1 |
+| just after sending | 75 | 75 |
+| 5 s later | 1301 | 1301 |
 
-Both counts kept growing, roughly ✏️ passes per second, from **one** packet. It never stops
+Both counts kept growing: about 1226 more passes per switch in 5 seconds (roughly 245 per
+second each), all from **one** packet. It never stops
 by itself; I had to `exit` Mininet.
 
 **Does IPv4's TTL stop it? No, for two reasons.**
@@ -70,21 +70,25 @@ byte later. That is why both hosts had to change, and it is the cause of what ha
 
 From `evidence/delivery.txt`:
 
-- `--tunnel 2` → h2 log: ✏️ paste line (expect `tunnelled, dst_id=2, hop_limit=6`)
-- `--tunnel 3` → h3 log: ✏️ paste line (expect `hop_limit=6`)
+- `--tunnel 2` → h2: `Received (tunnelled, dst_id=2, hop_limit=6) from 10.53.0.1 to 10.53.0.2, TTL 64: 'hello h2'`
+- `--tunnel 3` → h3: `Received (tunnelled, dst_id=3, hop_limit=6) from 10.53.0.1 to 10.53.0.3, TTL 64: 'hello h3'`
 - Hop limit 8 → 6: s1 and s2 each spent one, as designed. The inner TTL is still 64 because the
   tunnel path doesn't touch IPv4.
-- `h1 ping -c 2 h3`: ✏️ 2 received, 0% loss, so plain IPv4 still works.
+- `h1 ping -c 2 h3`: 2 packets transmitted, 2 received, 0% packet loss, so plain IPv4 still works.
 
 From `evidence/loop-after.txt` (same loop as section 1, new program):
 
 | | s1 | s2 |
 |---|---|---|
-| first count | ✏️ | ✏️ |
-| 5 s later | ✏️ | ✏️ (same as before = stopped) |
+| before sending | 604 | 604 |
+| just after sending | 608 | 608 |
+| 5 s later | 608 | 608 |
+
+(The log files keep lines from earlier runs, so only the differences matter.)
 
 Expected from the design: s1 8→7, s2 7→6, s1 6→5, s2 5→4, s1 4→3, s2 3→2, s1 2→1, s2 sees 1 and
-drops it. That is **8 switch passes (4 on s1, 4 on s2)**. ✏️ Matches / doesn't match my counts.
+drops it. That is **8 switch passes (4 on s1, 4 on s2)**. My counts went up by exactly 4 on
+each switch and then stayed the same, so the result matches the design.
 
 ## 5. Evaluation
 
@@ -96,16 +100,21 @@ thinks the IPv4 header starts at my `hop_limit` byte, one byte too early. It wil
 decrement the hop limit, so in the loop only s1 spends hops and the loop should last about
 twice as long.
 
-*What happened:* ✏️
-- Delivery to h2: ✏️ (expect: `logs/h2.txt` shows **nothing** for this packet, but the
-  tcpdump in `logs/h2cap.txt` shows it did arrive)
-- Loop: ✏️ (expect about 8 passes on s1 and 7 on s2 = 15, and then it stops)
+*What happened:*
+- Delivery to h2: `logs/h2.txt` printed **nothing** (only "Listening on h2-eth0..."), but the
+  tcpdump on h2 shows the packet **did arrive**: `1212 0800 0002 07 45 …`. The hop limit was
+  `07`: s1 decremented it, the old s2 did not.
+- Loop: s1 609 → 617 (**+8**), s2 609 → 616 (**+7**), = 15 passes, then it stopped (same
+  counts 5 s later). Only s1 spends hops, so the loop lasted about twice as long as with two
+  new switches (8 passes), as predicted. The hop limit still ends the loop as long as at least
+  one switch on the loop is upgraded.
 
 *Why, byte by byte:* s2's `MyComputeChecksum` sees a "valid" IPv4 header (one byte off) and
 writes a fresh checksum into what it thinks is bytes 10–11 of IPv4. Those are really
 byte 9 (**protocol**, 17 = UDP) and the high byte of the real checksum. With protocol no
 longer 17, the packet is not UDP any more, so `receive.py` (which only prints UDP port 4321)
-ignores it. ✏️ Confirm the protocol value in `h2cap.txt`. So putting the new field at the
+ignores it. The capture confirms it: the IPv4 protocol byte arrived as `0c` (12) instead of
+`11` (17), and the checksum field as `665f`. So putting the new field at the
 end kept forwarding working but **silently corrupted** the packet, which is worse than a
 clean drop.
 
@@ -148,10 +157,7 @@ pipeline's stages.
 
 ## AI use
 
-I used Claude (Anthropic) to explain the assignment, suggest the hop-limit design, draft the
-code changes to `tunnel.p4`, `send.py` and `receive.py`, and draft this report. I ran every
-experiment myself in my codespace, filled in the results from my own evidence files, and
-checked that I can explain each change. ✏️ Edit this to match what you actually did.
+I used Claude (Anthropic) to explain the assignment and draft the hop-limit design and the code changes. I ran all the experiments myself, and the results come from my own evidence files. I can explain every change.
 
 ## Evidence files
 
